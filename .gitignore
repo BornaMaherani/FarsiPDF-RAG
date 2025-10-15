@@ -1,4 +1,5 @@
-*.env
+.env
 .gitignore
 .pytest_cache/
 __pycache__/
+tests/

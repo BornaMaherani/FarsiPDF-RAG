@@ -1,4 +1,8 @@
-from .text_processor import TextProcessor, FarsiNormalizer, TextUnit
-from .pdf_processor import PDFProcessor, PDFExtractionConfig
+"""
+Processors package for Persian text and PDF processing.
+"""
 
-__all__ = ["TextProcessor", "PDFProcessor", "FarsiNormalizer", "PDFExtractionConfig", "TextUnit"]
+from .text_processor import *
+from .pdf_processor import *
+
+__all__ = ["PersianTextProcessor", "PDFProcessor"]

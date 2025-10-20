@@ -1,493 +1,226 @@
+"""
+Persian text processor using Hazm for normalization, tokenization, and sentence splitting.
+"""
+
 import re
-import logging
-from typing import List, Dict, Any, Tuple, Optional
+from typing import List, Dict, Any, Optional
 from dataclasses import dataclass
-from enum import Enum
 
 try:
     from hazm import Normalizer, sent_tokenize, word_tokenize
     HAZM_AVAILABLE = True
 except ImportError:
     HAZM_AVAILABLE = False
-    logging.warning("Hazm not installed. Farsi text processing will be limited.")
-
-class TextUnit(Enum):
-    """Types of text units for chunking"""
-    CHARACTER = "character"
-    SENTENCE = "sentence"
-    PARAGRAPH = "paragraph"
-    SECTION = "section"
 
 @dataclass
-class TextChunk:
-    """Represents a processed text chunk with metadata"""
+class ProcessedSentence:
+    """Represents a processed sentence with metadata."""
     text: str
-    chunk_id: str
-    page_number: int
-    section_title: Optional[str]
-    char_count: int
-    word_count: int
-    metadata: Dict[str, Any]
+    original_text: str
+    sentence_index: int
+    token_count: int
+    has_bullet: bool
+    bullet_level: int  # 0: no bullet, 1: main bullet (•), 2: sub-bullet (o)
+    is_paragraph_start: bool
 
-class FarsiNormalizer:
+class PersianTextProcessor:
     """
-    Comprehensive Farsi text normalizer with configurable rules.
-    Handles character normalization, digit conversion, and text cleaning.
+    Advanced Persian text processor using Hazm for Farsi text normalization and sentence splitting.
     """
     
     def __init__(self, 
-                 normalize_digits: bool = True,
-                 normalize_characters: bool = True,
-                 remove_diacritics: bool = True,
-                 fix_ocr_errors: bool = True,
-                 remove_line_breaks: bool = True):
+                 normalize_text: bool = True,
+                 split_sentences: bool = True,
+                 remove_extra_spaces: bool = True):
         """
-        Initialize Farsi normalizer with configurable rules.
+        Initialize Persian text processor.
+        
+        Args:
+            normalize_text: Whether to normalize Persian text
+            split_sentences: Whether to split text into sentences
+            remove_extra_spaces: Whether to remove extra whitespace
         """
-        self.normalize_digits = normalize_digits
-        self.normalize_characters = normalize_characters
-        self.remove_diacritics = remove_diacritics
-        self.fix_ocr_errors = fix_ocr_errors
-        self.remove_line_breaks = remove_line_breaks
+        if not HAZM_AVAILABLE:
+            raise ImportError(
+                "Hazm is not installed. Install it with: pip install hazm"
+            )
         
-        if HAZM_AVAILABLE:
-            self.hazm_normalizer = Normalizer()
+        self.normalizer = Normalizer()
+        self.normalize_text = normalize_text
+        self.split_sentences = split_sentences
+        self.remove_extra_spaces = remove_extra_spaces
         
-        # Character normalization mappings
-        self.char_replacements = {
-            'ي': 'ی', 'ك': 'ک', 'ۂ': 'ه', 'ة': 'ه', 'ؤ': 'و', 
-            'إ': 'ا', 'أ': 'ا', 'ٱ': 'ا', 'ٳ': 'ا'
-        }
+        # Bullet point patterns - expanded list
+        self.main_bullet_patterns = ['•', '·', '▪', '➢', '–', '*', '‌•', '‌·']  # Added zero-width variants
+        self.sub_bullet_patterns = ['o', '◦', '○', '◯', '⭘', '‌o', '‌◦']
         
-        # Digit normalization (Arabic-Indic to Western)
-        self.digit_replacements = {
-            '٠': '0', '١': '1', '٢': '2', '٣': '3', '٤': '4',
-            '٥': '5', '٦': '6', '٧': '7', '٨': '8', '٩': '9'
-        }
-        
-        # Common OCR error corrections
-        self.ocr_corrections = {
-            'ـ': '-', '٬': ',', '؛': ';', '؟': '?', '٪': '%'
-        }
-        
-        # Diacritics to remove
-        self.diacritics = ['َ', 'ُ', 'ِ', 'ّ', 'ْ', 'ً', 'ٌ', 'ٍ', 'ٰ', '۟', '۠', 'ۢ', 'ۣ', 'ۥ', 'ۦ', 'ۧ', 'ۨ']
-    
-    def normalize(self, text: str) -> str:
-        """Apply comprehensive Farsi normalization to text."""
-        if not text or not isinstance(text, str):
-            return ""
-        
-        # Step 1: Basic cleaning
-        text = self._basic_cleaning(text)
-        
-        # Step 2: Remove line breaks and join hyphenated words
-        if self.remove_line_breaks:
-            text = self._fix_line_breaks(text)
-        
-        # Step 3: Apply Hazm normalization if available
-        if HAZM_AVAILABLE:
-            text = self._hazm_normalization(text)
-        
-        # Step 4: Character normalization
-        if self.normalize_characters:
-            text = self._character_normalization(text)
-        
-        # Step 5: Digit normalization
-        if self.normalize_digits:
-            text = self._digit_normalization(text)
-        
-        # Step 6: Remove diacritics
-        if self.remove_diacritics:
-            text = self._remove_diacritics(text)
-        
-        # Step 7: Fix OCR errors
-        if self.fix_ocr_errors:
-            text = self._fix_ocr_errors(text)
-        
-        # Step 8: Final cleaning
-        text = self._final_cleaning(text)
-        
-        return text
-    
-    def _basic_cleaning(self, text: str) -> str:
-        """Apply basic text cleaning"""
-        text = text.strip()
-        text = re.sub(r'\s+', ' ', text)
-        text = re.sub(r'\n+', '\n', text)
-        return text
-    
-    def _fix_line_breaks(self, text: str) -> str:
-        """Fix hyphenated line breaks and join broken words"""
-        text = re.sub(r'(\S)-\s*\n\s*', r'\1', text)
-        text = re.sub(r'\s*-\s*', ' ', text)
-        
-        lines = text.split('\n')
-        joined_lines = []
-        
-        for i, line in enumerate(lines):
-            line = line.strip()
-            if not line:
-                continue
-                
-            if (i < len(lines) - 1 and 
-                not re.search(r'[.!?؟]\s*$', line) and
-                lines[i + 1].strip()):
-                line = line + ' ' + lines[i + 1].strip()
-                lines[i + 1] = ""
-            
-            joined_lines.append(line)
-        
-        return '\n'.join(joined_lines)
-    
-    def _hazm_normalization(self, text: str) -> str:
-        """Apply Hazm normalization"""
-        try:
-            return self.hazm_normalizer.normalize(text)
-        except Exception as e:
-            logging.warning(f"Hazm normalization failed: {e}")
-            return text
-    
-    def _character_normalization(self, text: str) -> str:
-        """Normalize Farsi/Arabic character variants"""
-        for old, new in self.char_replacements.items():
-            text = text.replace(old, new)
-        return text
-    
-    def _digit_normalization(self, text: str) -> str:
-        """Convert Arabic-Indic digits to Western digits"""
-        for old, new in self.digit_replacements.items():
-            text = text.replace(old, new)
-        return text
-    
-    def _remove_diacritics(self, text: str) -> str:
-        """Remove Farsi diacritical marks"""
-        for diacritic in self.diacritics:
-            text = text.replace(diacritic, '')
-        return text
-    
-    def _fix_ocr_errors(self, text: str) -> str:
-        """Fix common OCR errors"""
-        for old, new in self.ocr_corrections.items():
-            text = text.replace(old, new)
-        return text
-    
-    def _final_cleaning(self, text: str) -> str:
-        """Apply final cleaning steps"""
-        text = re.sub(r'\s+([.,!?؛:])', r'\1', text)
-        text = re.sub(r'([.,!?؛:])\s+', r'\1 ', text)
-        text = re.sub(r'([.!?؟])([^\s])', r'\1 \2', text)
-        return text.strip()
-
-class TextProcessor:
-    """
-    Advanced Persian text processor with structure-aware chunking.
-    Handles Farsi text preprocessing and intelligent chunking for RAG systems.
-    """
-    
-    def __init__(self, 
-                 max_chunk_size: int = 500,
-                 chunk_overlap: int = 50,
-                 chunk_by: TextUnit = TextUnit.SENTENCE,
-                 normalizer_config: Optional[Dict[str, Any]] = None):
-        """
-        Initialize the text processor.
-        """
-        self.max_chunk_size = max_chunk_size
-        self.chunk_overlap = chunk_overlap
-        self.chunk_by = chunk_by
-        
-        normalizer_config = normalizer_config or {}
-        self.normalizer = FarsiNormalizer(**normalizer_config)
-        
-        logging.info(f"TextProcessor initialized: chunk_by={chunk_by}, max_size={max_chunk_size}")
-    
     def normalize_persian_text(self, text: str) -> str:
-        """Normalize Persian text using comprehensive normalizer."""
-        return self.normalizer.normalize(text)
-    
-    def split_paragraphs(self, text: str) -> List[str]:
-        """Split text into paragraphs using multiple strategies."""
-        if not text:
-            return []
+        """
+        Normalize Persian text using Hazm and custom rules.
         
-        normalized_text = self.normalize_persian_text(text)
-        paragraphs = re.split(r'\n\s*\n', normalized_text)
-        paragraphs = [p.strip() for p in paragraphs if p.strip()]
+        Args:
+            text: Input Persian text
+            
+        Returns:
+            Normalized Persian text
+        """
+        if not text.strip():
+            return text
+            
+        # Apply Hazm normalization first (this handles zero-width spaces properly)
+        normalized = self.normalizer.normalize(text)
         
-        return paragraphs
-    
-    def split_sentences(self, text: str) -> List[str]:
-        """Split text into sentences using Hazm or fallback methods."""
-        if not text:
-            return []
-        
-        normalized_text = self.normalize_persian_text(text)
-        
-        if HAZM_AVAILABLE:
-            try:
-                return sent_tokenize(normalized_text)
-            except Exception as e:
-                logging.warning(f"Hazm sentence tokenization failed: {e}")
-        
-        return self._fallback_sentence_split(normalized_text)
-    
-    def _fallback_sentence_split(self, text: str) -> List[str]:
-        """Fallback sentence splitting for Farsi text."""
-        sentence_endings = ['.', '!', '؟', '?', '۔', ';', '؛']
-        
-        sentences = []
-        current_sentence = ""
-        
-        for char in text:
-            current_sentence += char
-            if char in sentence_endings:
-                if self._is_sentence_end(current_sentence, char):
-                    sentences.append(current_sentence.strip())
-                    current_sentence = ""
-        
-        if current_sentence.strip():
-            sentences.append(current_sentence.strip())
-        
-        return [s for s in sentences if s]
-    
-    def _is_sentence_end(self, text: str, ending_char: str) -> bool:
-        """Determine if a character is really a sentence end."""
-        farsi_abbreviations = {
-            'دكتر', 'دکتر', 'دك', 'دک', 'پروفسور', 'دکترا', 'دکتری',
-            'كارشناسي', 'کارشناسی', 'ارشد', 'دكتري', 'دکتری'
-        }
-        
-        if ending_char != '.':
-            return True
-        
-        words = text.split()
-        if words:
-            last_word = words[-1].rstrip('.')
-            if last_word.lower() in farsi_abbreviations:
-                return False
-        
-        return True
-    
-    def detect_sections(self, text: str) -> List[Tuple[str, str]]:
-        """Detect sections in text based on common patterns."""
-        if not text:
-            return []
-        
-        section_patterns = [
-            r'^(?:فصل|بخش)\s*[\d:]+\s*[-:]?\s*(.+)$',
-            r'^(\d+\.\d*\.?\s*.+)$',
-            r'^([^\n]{2,50}):$',
+        # Additional Farsi-specific normalization
+        replacements = [
+            ('ي', 'ی'),  # Normalize Farsi yeh
+            ('ك', 'ک'),  # Normalize Farsi kaf
+            ('ٰ', ''),   # Remove some diacritics
+            ('ّ', ''),   # Remove shadda
+            # Don't replace zero-width non-joiner - Hazm handles this properly
+            ('\u200d', ''),   # Remove zero-width joiner
         ]
         
-        lines = text.split('\n')
-        sections = []
-        current_section = []
-        current_title = "بدون عنوان"
+        for old, new in replacements:
+            normalized = normalized.replace(old, new)
         
-        for line in lines:
-            line = line.strip()
-            if not line:
+        # Remove extra spaces if requested (but preserve single spaces)
+        if self.remove_extra_spaces:
+            normalized = re.sub(r'\s+', ' ', normalized).strip()
+            
+        return normalized
+    
+    def detect_bullet_level(self, text: str) -> tuple[bool, int]:
+        """
+        Detect if text starts with a bullet and determine its level.
+        
+        Args:
+            text: Input text
+            
+        Returns:
+            Tuple of (has_bullet, bullet_level)
+        """
+        text = text.strip()
+        if not text:
+            return False, 0
+        
+        # Check for main bullets (including zero-width variants)
+        for bullet in self.main_bullet_patterns:
+            if text.startswith(bullet):
+                return True, 1
+            # Also check with space after bullet
+            if text.startswith(bullet + ' '):
+                return True, 1
+                
+        # Check for sub-bullets (including zero-width variants)
+        for bullet in self.sub_bullet_patterns:
+            if text.startswith(bullet):
+                return True, 2
+            # Also check with space after bullet
+            if text.startswith(bullet + ' '):
+                return True, 2
+                
+        return False, 0
+    
+    def split_into_sentences(self, text: str) -> List[ProcessedSentence]:
+        """
+        Split text into sentences using Hazm's sentence tokenizer.
+        
+        Args:
+            text: Input text to split
+            
+        Returns:
+            List of processed sentences with metadata
+        """
+        if not text.strip():
+            return []
+        
+        # Normalize text if enabled
+        if self.normalize_text:
+            text = self.normalize_persian_text(text)
+        
+        # Use Hazm for sentence tokenization
+        raw_sentences = sent_tokenize(text)
+        
+        processed_sentences = []
+        
+        for i, raw_sentence in enumerate(raw_sentences):
+            if not raw_sentence.strip():
                 continue
             
-            is_section_header = False
-            for pattern in section_patterns:
-                match = re.match(pattern, line, re.IGNORECASE)
-                if match:
-                    if current_section:
-                        sections.append((current_title, '\n'.join(current_section)))
-                    
-                    current_title = match.group(1).strip()
-                    current_section = []
-                    is_section_header = True
-                    break
+            # Clean the sentence text
+            sentence_text = raw_sentence.strip()
             
-            if not is_section_header:
-                current_section.append(line)
-        
-        if current_section:
-            sections.append((current_title, '\n'.join(current_section)))
-        
-        return sections
-    
-    def create_text_chunks(self, text: str, page_number: int = 1, 
-                          source_metadata: Dict[str, Any] = None) -> List[TextChunk]:
-        """Create intelligent text chunks based on document structure."""
-        if not text:
-            return []
-        
-        normalized_text = self.normalize_persian_text(text)
-        source_metadata = source_metadata or {}
-        
-        if self.chunk_by == TextUnit.PARAGRAPH:
-            return self._chunk_by_paragraphs(normalized_text, page_number, source_metadata)
-        elif self.chunk_by == TextUnit.SECTION:
-            return self._chunk_by_sections(normalized_text, page_number, source_metadata)
-        elif self.chunk_by == TextUnit.SENTENCE:
-            return self._chunk_by_sentences(normalized_text, page_number, source_metadata)
-        else:
-            return self._chunk_by_characters(normalized_text, page_number, source_metadata)
-    
-    def _chunk_by_paragraphs(self, text: str, page_number: int, 
-                           source_metadata: Dict[str, Any]) -> List[TextChunk]:
-        """Chunk text by paragraphs with intelligent splitting"""
-        paragraphs = self.split_paragraphs(text)
-        chunks = []
-        chunk_id = 0
-        
-        for paragraph in paragraphs:
-            if len(paragraph) <= self.max_chunk_size:
-                words = self.tokenize_words(paragraph)
-                chunk = TextChunk(
-                    text=paragraph,
-                    chunk_id=f"page_{page_number}_chunk_{chunk_id}",
-                    page_number=page_number,
-                    section_title=None,
-                    char_count=len(paragraph),
-                    word_count=len(words),
-                    metadata=source_metadata.copy()
-                )
-                chunks.append(chunk)
-                chunk_id += 1
-            else:
-                sentence_chunks = self._chunk_by_sentences(paragraph, page_number, source_metadata)
-                for sc in sentence_chunks:
-                    sc.chunk_id = f"page_{page_number}_chunk_{chunk_id}"
-                    chunk_id += 1
-                chunks.extend(sentence_chunks)
-        
-        return chunks
-    
-    def _chunk_by_sections(self, text: str, page_number: int, 
-                          source_metadata: Dict[str, Any]) -> List[TextChunk]:
-        """Chunk text by detected sections"""
-        sections = self.detect_sections(text)
-        chunks = []
-        chunk_id = 0
-        
-        for section_title, section_content in sections:
-            section_metadata = source_metadata.copy()
-            section_metadata["section_title"] = section_title
+            # Detect bullet points on the cleaned sentence
+            has_bullet, bullet_level = self.detect_bullet_level(sentence_text)
             
-            section_chunks = self._chunk_by_paragraphs(section_content, page_number, section_metadata)
+            # If no bullet detected but this is the first sentence after a bullet line,
+            # check if it should inherit the bullet context
+            if not has_bullet and i > 0:
+                prev_sentence = processed_sentences[-1]
+                if prev_sentence.has_bullet and len(sentence_text) < 100:
+                    # This might be a continuation of previous bullet point
+                    has_bullet = True
+                    bullet_level = prev_sentence.bullet_level
             
-            for chunk in section_chunks:
-                chunk.chunk_id = f"page_{page_number}_chunk_{chunk_id}"
-                chunk.section_title = section_title
-                chunk_id += 1
+            # Tokenize to get word count
+            tokens = word_tokenize(sentence_text)
             
-            chunks.extend(section_chunks)
-        
-        return chunks
-    
-    def _chunk_by_sentences(self, text: str, page_number: int, 
-                           source_metadata: Dict[str, Any]) -> List[TextChunk]:
-        """Chunk text by sentences with overlap"""
-        sentences = self.split_sentences(text)
-        chunks = []
-        current_chunk = ""
-        chunk_id = 0
-        
-        for sentence in sentences:
-            if len(current_chunk) + len(sentence) <= self.max_chunk_size:
-                current_chunk += " " + sentence if current_chunk else sentence
-            else:
-                if current_chunk:
-                    words = self.tokenize_words(current_chunk)
-                    chunk = TextChunk(
-                        text=current_chunk.strip(),
-                        chunk_id=f"page_{page_number}_chunk_{chunk_id}",
-                        page_number=page_number,
-                        section_title=None,
-                        char_count=len(current_chunk),
-                        word_count=len(words),
-                        metadata=source_metadata.copy()
-                    )
-                    chunks.append(chunk)
-                    chunk_id += 1
-                
-                current_chunk = sentence
-        
-        if current_chunk:
-            words = self.tokenize_words(current_chunk)
-            chunk = TextChunk(
-                text=current_chunk.strip(),
-                chunk_id=f"page_{page_number}_chunk_{chunk_id}",
-                page_number=page_number,
-                section_title=None,
-                char_count=len(current_chunk),
-                word_count=len(words),
-                metadata=source_metadata.copy()
+            processed_sentence = ProcessedSentence(
+                text=sentence_text,
+                original_text=raw_sentence,
+                sentence_index=i,
+                token_count=len(tokens),
+                has_bullet=has_bullet,
+                bullet_level=bullet_level,
+                is_paragraph_start=(i == 0 or raw_sentences[i-1].endswith(('\n', '\n\n')))
             )
-            chunks.append(chunk)
-        
-        return chunks
-    
-    def _chunk_by_characters(self, text: str, page_number: int, 
-                            source_metadata: Dict[str, Any]) -> List[TextChunk]:
-        """Fallback: chunk by fixed character size"""
-        chunks = []
-        start = 0
-        chunk_id = 0
-        
-        while start < len(text):
-            end = start + self.max_chunk_size
-            if end > len(text):
-                end = len(text)
             
-            chunk_text = text[start:end]
-            words = self.tokenize_words(chunk_text)
-            
-            chunk = TextChunk(
-                text=chunk_text,
-                chunk_id=f"page_{page_number}_chunk_{chunk_id}",
-                page_number=page_number,
-                section_title=None,
-                char_count=len(chunk_text),
-                word_count=len(words),
-                metadata=source_metadata.copy()
-            )
-            chunks.append(chunk)
-            
-            start = end - self.chunk_overlap
-            chunk_id += 1
+            processed_sentences.append(processed_sentence)
         
-        return chunks
+        return processed_sentences
     
-    def tokenize_words(self, text: str) -> List[str]:
-        """Tokenize text into words using Hazm or fallback methods."""
-        if not text:
-            return []
+    def process_text(self, text: str) -> List[ProcessedSentence]:
+        """
+        Main method to process text - normalizes and splits into sentences.
         
-        normalized_text = self.normalize_persian_text(text)
-        
-        if HAZM_AVAILABLE:
-            try:
-                return word_tokenize(normalized_text)
-            except Exception as e:
-                logging.warning(f"Hazm word tokenization failed: {e}")
-        
-        return normalized_text.split()
+        Args:
+            text: Input text to process
+            
+        Returns:
+            List of processed sentences with metadata
+        """
+        return self.split_into_sentences(text)
     
-    def get_processing_stats(self, text: str) -> Dict[str, Any]:
-        """Get comprehensive statistics about text processing."""
-        normalized = self.normalize_persian_text(text)
-        sentences = self.split_sentences(text)
-        words = self.tokenize_words(text)
-        paragraphs = self.split_paragraphs(text)
-        sections = self.detect_sections(text)
-        chunks = self.create_text_chunks(text)
+    def get_processing_stats(self, sentences: List[ProcessedSentence]) -> Dict[str, Any]:
+        """
+        Get statistics about processed sentences.
+        
+        Args:
+            sentences: List of processed sentences
+            
+        Returns:
+            Dictionary with processing statistics
+        """
+        if not sentences:
+            return {
+                "total_sentences": 0,
+                "total_tokens": 0,
+                "main_bullets": 0,
+                "sub_bullets": 0,
+                "paragraph_starts": 0,
+                "average_sentence_length": 0
+            }
+        
+        total_tokens = sum(s.token_count for s in sentences)
+        main_bullets = sum(1 for s in sentences if s.bullet_level == 1)
+        sub_bullets = sum(1 for s in sentences if s.bullet_level == 2)
+        paragraph_starts = sum(1 for s in sentences if s.is_paragraph_start)
         
         return {
-            "original_length": len(text),
-            "normalized_length": len(normalized),
-            "sentence_count": len(sentences),
-            "word_count": len(words),
-            "paragraph_count": len(paragraphs),
-            "section_count": len(sections),
-            "chunk_count": len(chunks),
-            "average_sentence_length": len(normalized) / max(1, len(sentences)),
-            "average_words_per_sentence": len(words) / max(1, len(sentences)),
-            "chunking_method": self.chunk_by.value,
-            "hazm_available": HAZM_AVAILABLE
+            "total_sentences": len(sentences),
+            "total_tokens": total_tokens,
+            "main_bullets": main_bullets,
+            "sub_bullets": sub_bullets,
+            "paragraph_starts": paragraph_starts,
+            "average_sentence_length": total_tokens / len(sentences)
         }

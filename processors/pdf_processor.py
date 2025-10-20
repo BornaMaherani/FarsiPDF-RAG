@@ -1,339 +1,302 @@
+"""
+PDF processor for Persian PDFs with advanced text extraction and sentence chunking.
+"""
+
 import os
-import logging
-import hashlib
 import re
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Iterator, Tuple
 from dataclasses import dataclass
-from pathlib import Path
+import hashlib
+import PyPDF2
 
-try:
-    import PyPDF2
-    PYPDF2_AVAILABLE = True
-except ImportError:
-    PYPDF2_AVAILABLE = False
-
-try:
-    import pdfplumber
-    PDFPLUMBER_AVAILABLE = True
-except ImportError:
-    PDFPLUMBER_AVAILABLE = False
-
-from .text_processor import TextProcessor, TextChunk, TextUnit
+from .text_processor import PersianTextProcessor, ProcessedSentence
 
 @dataclass
-class PDFExtractionConfig:
-    """Configuration for PDF extraction and processing"""
-    prefer_pdfplumber: bool = True
-    extract_tables: bool = False
-    remove_headers_footers: bool = True
-    header_footer_threshold: float = 0.1
-    min_text_length: int = 10
-    encoding: str = "utf-8"
-
-@dataclass
-class PDFExtractionResult:
-    """Represents the result of PDF extraction and processing"""
-    success: bool
-    text_chunks: List[TextChunk]
-    total_pages: int
-    processed_pages: int
+class PDFChunk:
+    """Represents a chunk of text from PDF with metadata."""
+    text: str
+    sentence: ProcessedSentence
+    page_number: int
+    chunk_id: str
     metadata: Dict[str, Any]
-    processing_stats: Dict[str, Any]
-    error: Optional[str] = None
 
 class PDFProcessor:
     """
-    Advanced PDF processor for Farsi documents with intelligent text extraction.
-    Supports structure-aware processing and comprehensive metadata preservation.
+    Advanced PDF processor for Persian documents with sentence-level chunking.
+    Uses the enhanced Farsi text extraction method we discussed.
     """
     
     def __init__(self, 
-                 text_processor: Optional[TextProcessor] = None,
-                 config: Optional[PDFExtractionConfig] = None):
+                 text_processor: Optional[PersianTextProcessor] = None,
+                 min_sentence_length: int = 10,
+                 max_sentence_length: int = 200):
         """
         Initialize PDF processor.
+        
+        Args:
+            text_processor: PersianTextProcessor instance (creates default if None)
+            min_sentence_length: Minimum characters for a valid sentence
+            max_sentence_length: Maximum characters for a valid sentence
         """
-        self.text_processor = text_processor or TextProcessor()
-        self.config = config or PDFExtractionConfig()
-        
-        if not PYPDF2_AVAILABLE and not PDFPLUMBER_AVAILABLE:
-            logging.warning("No PDF processing libraries available. Install PyPDF2 or pdfplumber.")
-        
-        logging.info(f"PDFProcessor initialized with config: {self.config}")
+        self.text_processor = text_processor or PersianTextProcessor()
+        self.min_sentence_length = min_sentence_length
+        self.max_sentence_length = max_sentence_length
     
-    def extract_text_from_pdf(self, pdf_path: str) -> PDFExtractionResult:
-        """Extract and process text from PDF file with comprehensive metadata."""
-        if not os.path.exists(pdf_path):
-            return PDFExtractionResult(
-                success=False,
-                text_chunks=[],
-                total_pages=0,
-                processed_pages=0,
-                metadata={},
-                processing_stats={},
-                error=f"PDF file not found: {pdf_path}"
-            )
+    def extract_text_from_pdf(self, pdf_path: str) -> List[Tuple[int, str]]:
+        """
+        Extract text from PDF with preserved structure using enhanced PyPDF2 method.
         
-        try:
-            if self.config.prefer_pdfplumber and PDFPLUMBER_AVAILABLE:
-                return self._extract_with_pdfplumber(pdf_path)
-            elif PYPDF2_AVAILABLE:
-                return self._extract_with_pypdf2(pdf_path)
-            else:
-                return PDFExtractionResult(
-                    success=False,
-                    text_chunks=[],
-                    total_pages=0,
-                    processed_pages=0,
-                    metadata={},
-                    processing_stats={},
-                    error="No PDF processing library available"
-                )
-                
-        except Exception as e:
-            logging.error(f"PDF extraction failed: {e}")
-            return PDFExtractionResult(
-                success=False,
-                text_chunks=[],
-                total_pages=0,
-                processed_pages=0,
-                metadata={},
-                processing_stats={},
-                error=str(e)
-            )
-    
-    def _extract_with_pdfplumber(self, pdf_path: str) -> PDFExtractionResult:
-        """Extract text using pdfplumber with advanced features."""
-        all_chunks = []
-        total_pages = 0
-        processed_pages = 0
-        total_extracted_text = ""
-        
-        with pdfplumber.open(pdf_path) as pdf:
-            total_pages = len(pdf.pages)
-            pdf_metadata = self._get_comprehensive_pdf_metadata(pdf_path, pdf)
+        Args:
+            pdf_path: Path to PDF file
             
-            for page_num, page in enumerate(pdf.pages, 1):
-                try:
-                    text = page.extract_text(
-                        layout=self.config.extract_tables,
-                        use_text_flow=True
-                    )
-                    
-                    if text and len(text.strip()) >= self.config.min_text_length:
-                        if self.config.remove_headers_footers:
-                            text = self._remove_headers_footers(text, page)
-                        
-                        total_extracted_text += f"\n\n--- Page {page_num} ---\n{text}"
-                        
-                        source_metadata = {
-                            **pdf_metadata,
-                            "page_number": page_num,
-                            "extraction_method": "pdfplumber",
-                            "page_width": page.width,
-                            "page_height": page.height,
-                            "has_tables": len(page.find_tables()) > 0 if self.config.extract_tables else False
-                        }
-                        
-                        chunks = self.text_processor.create_text_chunks(
-                            text=text,
-                            page_number=page_num,
-                            source_metadata=source_metadata
-                        )
-                        all_chunks.extend(chunks)
-                        processed_pages += 1
-                        
-                except Exception as e:
-                    logging.warning(f"Failed to process page {page_num}: {e}")
-                    continue
+        Returns:
+            List of tuples (page_number, extracted_text)
+        """
+        if not os.path.exists(pdf_path):
+            raise FileNotFoundError(f"PDF file not found: {pdf_path}")
         
-        processing_stats = self.text_processor.get_processing_stats(total_extracted_text)
-        processing_stats.update({
-            "total_pages": total_pages,
-            "processed_pages": processed_pages,
-            "success_rate": processed_pages / max(1, total_pages) * 100
-        })
-        
-        return PDFExtractionResult(
-            success=len(all_chunks) > 0,
-            text_chunks=all_chunks,
-            total_pages=total_pages,
-            processed_pages=processed_pages,
-            metadata=pdf_metadata,
-            processing_stats=processing_stats
-        )
-    
-    def _extract_with_pypdf2(self, pdf_path: str) -> PDFExtractionResult:
-        """Extract text using PyPDF2 (fallback method)."""
-        all_chunks = []
-        total_extracted_text = ""
+        pages_text = []
         
         with open(pdf_path, 'rb') as file:
-            pdf_reader = PyPDF2.PdfReader(file)
-            total_pages = len(pdf_reader.pages)
-            pdf_metadata = self._get_comprehensive_pdf_metadata(pdf_path)
-            processed_pages = 0
+            reader = PyPDF2.PdfReader(file)
             
-            for page_num in range(total_pages):
+            for page_num, page in enumerate(reader.pages, 1):
                 try:
-                    page = pdf_reader.pages[page_num]
-                    text = page.extract_text()
+                    raw_text = page.extract_text()
+                    if not raw_text.strip():
+                        continue
+                        
+                    # Enhanced text extraction with structure preservation
+                    processed_text = self._process_page_text(raw_text, page_num)
+                    pages_text.append((page_num, processed_text))
                     
-                    if text and len(text.strip()) >= self.config.min_text_length:
-                        total_extracted_text += f"\n\n--- Page {page_num + 1} ---\n{text}"
-                        
-                        source_metadata = {
-                            **pdf_metadata,
-                            "page_number": page_num + 1,
-                            "extraction_method": "pypdf2"
-                        }
-                        
-                        chunks = self.text_processor.create_text_chunks(
-                            text=text,
-                            page_number=page_num + 1,
-                            source_metadata=source_metadata
-                        )
-                        all_chunks.extend(chunks)
-                        processed_pages += 1
-                        
                 except Exception as e:
-                    logging.warning(f"Failed to process page {page_num + 1}: {e}")
+                    print(f"Warning: Could not extract text from page {page_num}: {e}")
                     continue
         
-        processing_stats = self.text_processor.get_processing_stats(total_extracted_text)
-        processing_stats.update({
-            "total_pages": total_pages,
-            "processed_pages": processed_pages,
-            "success_rate": processed_pages / max(1, total_pages) * 100
-        })
-        
-        return PDFExtractionResult(
-            success=len(all_chunks) > 0,
-            text_chunks=all_chunks,
-            total_pages=total_pages,
-            processed_pages=processed_pages,
-            metadata=pdf_metadata,
-            processing_stats=processing_stats
-        )
+        return pages_text
     
-    def _remove_headers_footers(self, text: str, page) -> str:
-        """Attempt to remove headers and footers from page text."""
-        lines = text.split('\n')
-        if not lines or len(lines) < 3:
-            return text
+    def _process_page_text(self, raw_text: str, page_num: int) -> str:
+        """
+        Process raw page text to preserve structure for Persian content.
+        Based on our enhanced Farsi text extraction method.
         
+        Args:
+            raw_text: Raw text extracted from PDF page
+            page_num: Page number for context
+            
+        Returns:
+            Processed text with preserved structure
+        """
+        # Split into lines and clean
+        lines = raw_text.split('\n')
         cleaned_lines = []
+        current_paragraph = []
         
-        for i, line in enumerate(lines):
+        farsi_endings = ['۔', '،', '؛', '؟', '!', '.']
+        farsi_bullets = ['•', '·', '▪', '➢', '–', '-', '*', '•']
+        
+        for line in lines:
             line = line.strip()
             if not line:
+                if current_paragraph:
+                    cleaned_lines.append(' '.join(current_paragraph))
+                    current_paragraph = []
                 continue
             
-            if (i == 0 or i == len(lines) - 1) and len(line) < 20:
-                continue
+            # Check if this line should start a new paragraph
+            is_new_paragraph = (
+                not current_paragraph or
+                len(line) < 30 or
+                any(line.startswith(bullet) for bullet in farsi_bullets) or
+                any(line.endswith(ending) for ending in farsi_endings) or
+                (current_paragraph and len(current_paragraph[-1]) > 60)
+            )
             
-            if re.match(r'^\d+$', line):
-                continue
+            if is_new_paragraph and current_paragraph:
+                cleaned_lines.append(' '.join(current_paragraph))
+                current_paragraph = []
             
-            cleaned_lines.append(line)
+            current_paragraph.append(line)
         
-        return '\n'.join(cleaned_lines)
+        # Don't forget the last paragraph
+        if current_paragraph:
+            cleaned_lines.append(' '.join(current_paragraph))
+        
+        # Format bullet points consistently
+        final_lines = []
+        for line in cleaned_lines:
+            # Format main bullets
+            for bullet in ['•', '·', '▪', '➢']:
+                if line.startswith(bullet):
+                    line = f"• {line[len(bullet):].strip()}"
+                    break
+            
+            # Format sub-bullets
+            for bullet in ['o', '◦', '○']:
+                if line.startswith(bullet):
+                    line = f"o {line[len(bullet):].strip()}"
+                    break
+            
+            final_lines.append(line)
+        
+        return '\n'.join(final_lines)
     
-    def _get_comprehensive_pdf_metadata(self, pdf_path: str, pdf=None) -> Dict[str, Any]:
-        """Extract comprehensive metadata from PDF file."""
-        metadata = {
-            "source_file": os.path.basename(pdf_path),
-            "file_path": os.path.abspath(pdf_path),
-            "file_size": os.path.getsize(pdf_path),
-            "file_hash": self._get_file_hash(pdf_path),
-            "file_extension": ".pdf",
-            "processing_timestamp": str(os.path.getmtime(pdf_path))
-        }
+    def _generate_chunk_id(self, text: str, page_num: int, sentence_index: int) -> str:
+        """Generate unique chunk ID."""
+        content_hash = hashlib.md5(f"{text}_{page_num}_{sentence_index}".encode()).hexdigest()[:8]
+        return f"chunk_{page_num}_{sentence_index}_{content_hash}"
+    
+    def process_pdf(self, pdf_path: str, document_id: Optional[str] = None) -> List[PDFChunk]:
+        """
+        Process PDF and chunk into sentences with metadata.
         
+        Args:
+            pdf_path: Path to PDF file
+            document_id: Optional document identifier (uses filename if None)
+            
+        Returns:
+            List of PDF chunks ready for embedding
+        """
+        if document_id is None:
+            document_id = os.path.splitext(os.path.basename(pdf_path))[0]
+        
+        # Extract text from PDF
+        pages_text = self.extract_text_from_pdf(pdf_path)
+        
+        all_chunks = []
+        
+        for page_num, page_text in pages_text:
+            # Process page text into sentences
+            sentences = self.text_processor.process_text(page_text)
+            
+            # Filter sentences by length
+            filtered_sentences = [
+                s for s in sentences 
+                if self.min_sentence_length <= len(s.text) <= self.max_sentence_length
+            ]
+            
+            # Create chunks for each sentence
+            for sentence in filtered_sentences:
+                chunk_id = self._generate_chunk_id(sentence.text, page_num, sentence.sentence_index)
+                
+                chunk = PDFChunk(
+                    text=sentence.text,
+                    sentence=sentence,
+                    page_number=page_num,
+                    chunk_id=chunk_id,
+                    metadata={
+                        "document_id": document_id,
+                        "page_number": page_num,
+                        "sentence_index": sentence.sentence_index,
+                        "token_count": sentence.token_count,
+                        "has_bullet": sentence.has_bullet,
+                        "bullet_level": sentence.bullet_level,
+                        "is_paragraph_start": sentence.is_paragraph_start,
+                        "source_file": os.path.basename(pdf_path)
+                    }
+                )
+                
+                all_chunks.append(chunk)
+        
+        return all_chunks
+    
+    def process_pdf_to_embeddings_format(self, pdf_path: str, 
+                                       embedding_provider,
+                                       vector_store) -> Dict[str, Any]:
+        """
+        Process PDF and prepare for embedding storage in one go.
+        
+        Args:
+            pdf_path: Path to PDF file
+            embedding_provider: Embedding provider instance
+            vector_store: Vector store instance
+            
+        Returns:
+            Processing results and statistics
+        """
+        # Process PDF into chunks
+        chunks = self.process_pdf(pdf_path)
+        
+        if not chunks:
+            return {"success": False, "message": "No chunks extracted from PDF"}
+        
+        # Extract texts for embedding
+        texts = [chunk.text for chunk in chunks]
+        
+        # Generate embeddings
         try:
-            if PDFPLUMBER_AVAILABLE and pdf:
-                if hasattr(pdf, 'metadata') and pdf.metadata:
-                    metadata.update({
-                        "pdf_title": pdf.metadata.get('Title', ''),
-                        "pdf_author": pdf.metadata.get('Author', ''),
-                        "pdf_creator": pdf.metadata.get('Creator', ''),
-                        "pdf_producer": pdf.metadata.get('Producer', ''),
-                        "pdf_creation_date": str(pdf.metadata.get('CreationDate', '')),
-                        "pdf_modification_date": str(pdf.metadata.get('ModDate', ''))
-                    })
-            elif PYPDF2_AVAILABLE:
-                with open(pdf_path, 'rb') as file:
-                    pdf_reader = PyPDF2.PdfReader(file)
-                    if pdf_reader.metadata:
-                        metadata.update({
-                            "pdf_title": pdf_reader.metadata.get('/Title', ''),
-                            "pdf_author": pdf_reader.metadata.get('/Author', ''),
-                            "pdf_creator": pdf_reader.metadata.get('/Creator', ''),
-                            "pdf_producer": pdf_reader.metadata.get('/Producer', ''),
-                            "pdf_creation_date": str(pdf_reader.metadata.get('/CreationDate', ''))
-                        })
+            embeddings = embedding_provider.embed_texts(texts)
         except Exception as e:
-            logging.warning(f"Failed to extract PDF metadata: {e}")
+            return {"success": False, "message": f"Embedding generation failed: {e}"}
         
-        return metadata
+        # Store in vector database
+        stored_ids = []
+        for chunk, embedding in zip(chunks, embeddings):
+            try:
+                stored_id = vector_store.add_embeddings(
+                    embeddings=embedding,
+                    metadata=chunk.metadata,
+                    document_id=chunk.chunk_id
+                )
+                stored_ids.append(stored_id)
+            except Exception as e:
+                print(f"Warning: Failed to store chunk {chunk.chunk_id}: {e}")
+                continue
+        
+        # Get processing statistics
+        stats = self.text_processor.get_processing_stats([chunk.sentence for chunk in chunks])
+        
+        return {
+            "success": True,
+            "document_id": chunks[0].metadata["document_id"],
+            "total_chunks": len(chunks),
+            "stored_chunks": len(stored_ids),
+            "processing_stats": stats,
+            "chunk_ids": stored_ids
+        }
     
-    def _get_file_hash(self, file_path: str) -> str:
-        """Generate MD5 hash of file for identification."""
-        hash_md5 = hashlib.md5()
-        with open(file_path, "rb") as f:
-            for chunk in iter(lambda: f.read(4096), b""):
-                hash_md5.update(chunk)
-        return hash_md5.hexdigest()
-    
-    def process_pdf_for_rag(self, pdf_path: str) -> List[Dict[str, Any]]:
-        """Process PDF for RAG system ready format."""
-        extraction_result = self.extract_text_from_pdf(pdf_path)
+    def batch_process_pdfs(self, pdf_directory: str, 
+                          embedding_provider,
+                          vector_store,
+                          file_pattern: str = "*.pdf") -> Dict[str, Any]:
+        """
+        Process all PDFs in a directory.
         
-        if not extraction_result.success:
-            logging.error(f"PDF processing failed: {extraction_result.error}")
-            return []
+        Args:
+            pdf_directory: Directory containing PDF files
+            embedding_provider: Embedding provider instance
+            vector_store: Vector store instance
+            file_pattern: File pattern to match PDFs
+            
+        Returns:
+            Batch processing results
+        """
+        import glob
         
-        rag_documents = []
-        for chunk in extraction_result.text_chunks:
-            rag_doc = {
-                "text": chunk.text,
-                "metadata": {
-                    **chunk.metadata,
-                    "chunk_id": chunk.chunk_id,
-                    "page_number": chunk.page_number,
-                    "section_title": chunk.section_title,
-                    "char_count": chunk.char_count,
-                    "word_count": chunk.word_count,
-                    "source_type": "pdf"
-                },
-                "document_id": f"{chunk.metadata.get('file_hash', 'unknown')}_{chunk.chunk_id}"
-            }
-            rag_documents.append(rag_doc)
-        
-        logging.info(f"Processed {len(rag_documents)} chunks from {extraction_result.processed_pages}/"
-                    f"{extraction_result.total_pages} pages")
-        
-        return rag_documents
-    
-    def batch_process_pdfs(self, pdf_directory: str) -> Dict[str, List[Dict[str, Any]]]:
-        """Process all PDFs in a directory."""
-        pdf_dir = Path(pdf_directory)
-        if not pdf_dir.exists():
-            logging.error(f"PDF directory not found: {pdf_directory}")
-            return {}
-        
+        pdf_files = glob.glob(os.path.join(pdf_directory, file_pattern))
         results = {}
-        pdf_files = list(pdf_dir.glob("*.pdf"))
-        
-        logging.info(f"Found {len(pdf_files)} PDF files to process")
         
         for pdf_file in pdf_files:
             try:
-                rag_documents = self.process_pdf_for_rag(str(pdf_file))
-                results[pdf_file.name] = rag_documents
-                logging.info(f"Processed {pdf_file.name}: {len(rag_documents)} chunks")
+                result = self.process_pdf_to_embeddings_format(
+                    pdf_file, embedding_provider, vector_store
+                )
+                results[os.path.basename(pdf_file)] = result
             except Exception as e:
-                logging.error(f"Failed to process {pdf_file.name}: {e}")
-                results[pdf_file.name] = []
+                results[os.path.basename(pdf_file)] = {
+                    "success": False,
+                    "message": f"Processing failed: {e}"
+                }
         
-        return results
+        # Summary statistics
+        successful = sum(1 for r in results.values() if r.get("success", False))
+        total_chunks = sum(r.get("total_chunks", 0) for r in results.values() if r.get("success", False))
+        
+        return {
+            "processed_files": len(pdf_files),
+            "successful_files": successful,
+            "failed_files": len(pdf_files) - successful,
+            "total_chunks_processed": total_chunks,
+            "file_results": results
+        }
